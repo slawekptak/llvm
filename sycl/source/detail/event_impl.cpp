@@ -203,18 +203,23 @@ event_impl::event_impl(HostEventState State, private_tag) : MState(State) {
 
 void event_impl::setQueue(queue_impl &Queue) {
   MQueue = Queue.weak_from_this();
-  // Inherit profiling from the queue only if not already enabled per-event,
-  // per-event profiling takes precedence over queue-level profiling.
-  MIsProfilingEnabled = MIsProfilingEnabled || Queue.MIsProfilingEnabled;
+  // Profiling is decided for each signal; nothing carries over from an
+  // earlier signal of the event.
+  MIsProfilingEnabled = signalNeedsTimestamps(Queue);
 }
 
-ur_event_handle_t event_impl::createDeviceUrEvent(device_impl &Device) {
+bool event_impl::signalNeedsTimestamps(const queue_impl &Queue) const {
+  return MProfilingRequested || Queue.MIsProfilingEnabled;
+}
+
+ur_event_handle_t event_impl::createDeviceUrEvent(device_impl &Device,
+                                                  bool WithTimestamps) {
   assert(MContext && "createDeviceUrEvent requires a bound context");
 
   ur_event_handle_t EventHandle = nullptr;
   ur_exp_event_desc_t Desc = {};
   Desc.stype = UR_STRUCTURE_TYPE_EXP_EVENT_DESC;
-  if (MIsProfilingEnabled)
+  if (WithTimestamps)
     Desc.flags |= UR_EXP_EVENT_FLAG_ENABLE_PROFILING;
   if (MIPCEnabled)
     Desc.flags |= UR_EXP_EVENT_FLAG_IPC_EXP;
@@ -243,8 +248,12 @@ void event_impl::toDeviceEvent(queue_impl &Queue) {
   initContextIfNeeded();
 
   // get() may have already materialized the handle for an IPC event; reuse it.
-  if (getHandle() == nullptr)
-    setHandle(createDeviceUrEvent(Queue.getDeviceImpl()));
+  // Otherwise the backend event is created with the profiling flag if this
+  // signal records timestamps.
+  if (getHandle() == nullptr) {
+    MHandleHasTimestamps = signalNeedsTimestamps(Queue);
+    setHandle(createDeviceUrEvent(Queue.getDeviceImpl(), MHandleHasTimestamps));
+  }
 
   setQueue(Queue);
   MIsDefaultConstructed = false;
@@ -260,7 +269,8 @@ void event_impl::materializeIPCEvent() {
 
   // Any device in the context works; all support the IPC aspect.
   device_impl &Device = MContext->getDevices().front();
-  setHandle(createDeviceUrEvent(Device));
+  // An IPC event has no timestamps.
+  setHandle(createDeviceUrEvent(Device, /*WithTimestamps=*/false));
   // Leaves MIsDefaultConstructed set so a later signal still runs through
   // getHandleReusable.
 }
@@ -278,8 +288,10 @@ std::pair<void *, size_t> event_impl::getOrCreateIPCHandle() {
   return {MIPCHandleData, MIPCHandleDataSize};
 }
 
-ur_event_handle_t event_impl::getHandleReusable(queue_impl &Queue) {
+ur_event_handle_t event_impl::getHandleReusable(queue_impl &Queue,
+                                                bool &Created) {
   initContextIfNeeded();
+  Created = false;
 
   if (MContext->supportsReusableEvents()) {
     if (MIsDefaultConstructed) {
@@ -287,6 +299,14 @@ ur_event_handle_t event_impl::getHandleReusable(queue_impl &Queue) {
       // constructor), but not enqueued for signaling yet, change the event
       // state from default constructed to device event.
       toDeviceEvent(Queue);
+    } else if (signalNeedsTimestamps(Queue) && !MHandleHasTimestamps &&
+               !MIPCEnabled && !MOpenedFromIpc) {
+      // The current backend event cannot record timestamps, and a backend
+      // event cannot gain them: the signal uses a new one. A backend event
+      // with timestamps is kept for later signals that do not need them.
+      Created = true;
+      return createDeviceUrEvent(Queue.getDeviceImpl(),
+                                 /*WithTimestamps=*/true);
     }
   } else {
     // IPC support implies reusable-event support.
@@ -305,12 +325,19 @@ ur_event_handle_t event_impl::getHandleReusable(queue_impl &Queue) {
   return getHandle();
 }
 
-void event_impl::setHandleReusable(ur_event_handle_t Handle) {
-  // If reusable events are supported do nothing, as the UR handle is already
-  // set. If reusable events are not supported, set the handle of the new UR
-  // event.
+void event_impl::setHandleReusable(queue_impl &Queue, ur_event_handle_t Handle,
+                                   bool Created) {
+  // With reusable events the UR handle is already set, unless the signal
+  // created a new backend event. Without them, the barrier created the
+  // backend event of the signal.
   if (!MContext->supportsReusableEvents()) {
     setHandle(Handle);
+  } else if (Created) {
+    ur_event_handle_t Previous = getHandle();
+    setHandle(Handle);
+    MHandleHasTimestamps = signalNeedsTimestamps(Queue);
+    if (Previous && Previous != Handle)
+      getAdapter().call<UrApiKind::urEventRelease>(Previous);
   }
 }
 
@@ -475,6 +502,9 @@ event_impl::get_profiling_info<info::event_profiling::command_submit>() {
     return get_event_profiling_info<info::event_profiling::command_end>(
         this->getHandle(), this->getAdapter());
   }
+  // A signal of enqueue_signal_event records command_submit at the call.
+  if (MIsReusableSignal)
+    return MSubmitTime;
 
   // The delay between the submission and the actual start of a CommandBuffer
   // can be short. Consequently, the submission time, which is based on
@@ -508,7 +538,9 @@ event_impl::get_profiling_info<info::event_profiling::command_start>() {
   if (!MIsHostEvent) {
     auto Handle = getHandle();
     if (Handle) {
-      if (isProfilingTagEvent())
+      // An empty command, a profiling tag or a signal of
+      // enqueue_signal_event, starts when it ends.
+      if (isProfilingTagEvent() || MIsReusableSignal)
         return get_event_profiling_info<info::event_profiling::command_end>(
             Handle, this->getAdapter());
       return get_event_profiling_info<info::event_profiling::command_start>(

@@ -538,8 +538,10 @@ EventImplPtr queue_impl::submit_barrier_scheduler_bypass(
     EventForReuse->cleanupDependencyEvents();
   }
 
+  bool CreatedHandle = false;
   ur_event_handle_t UREvent =
-      EventForReuse ? EventForReuse->getHandleReusable(*this) : nullptr;
+      EventForReuse ? EventForReuse->getHandleReusable(*this, CreatedHandle)
+                    : nullptr;
   std::vector<ur_event_handle_t> RawDepEvents;
 
   if (DepEvents.size() > 0) {
@@ -555,12 +557,11 @@ EventImplPtr queue_impl::submit_barrier_scheduler_bypass(
                              : detail::event_impl::create_device_event(*this);
     if (EventForReuse) {
       ResEvent->setQueue(*this);
+      ResEvent->markAsReusableSignal();
     }
     ResEvent->setWorkerQueue(weak_from_this());
     ResEvent->setPotentiallyNativeRecorded(
         getContextImpl().isNativeRecordingActive());
-    if (EventForReuse)
-      ResEvent->markAsProfilingTagEvent();
     ResEvent->setSubmissionTime();
     ResEvent->setEnqueued();
     ResEvent->setStateIncomplete();
@@ -577,14 +578,29 @@ EventImplPtr queue_impl::submit_barrier_scheduler_bypass(
   }
 
   if (BarrierType == CGType::Barrier) {
-    if (RawDepEvents.size()) {
-      getAdapter().call<UrApiKind::urEnqueueEventsWait>(
-          getHandleRef(), RawDepEvents.size(), &RawDepEvents[0], nullptr);
-    }
+    // The barrier of a signal requests the event mode of the event, which
+    // applies when the barrier creates the backend event (without reusable
+    // events).
+    ur_exp_enqueue_ext_properties_t Properties{};
+    Properties.stype = UR_STRUCTURE_TYPE_EXP_ENQUEUE_EXT_PROPERTIES;
+    const bool LowPower = EventForReuse && EventForReuse->isLowPower();
+    if (LowPower)
+      Properties.flags |= UR_EXP_ENQUEUE_EXT_FLAG_LOW_POWER_EVENTS_SUPPORT;
+    try {
+      if (RawDepEvents.size()) {
+        getAdapter().call<UrApiKind::urEnqueueEventsWait>(
+            getHandleRef(), RawDepEvents.size(), &RawDepEvents[0], nullptr);
+      }
 
-    getAdapter().call<UrApiKind::urEnqueueEventsWaitWithBarrierExt>(
-        getHandleRef(), nullptr, 0, nullptr,
-        (DiscardEvent && !EventForReuse) ? nullptr : &UREvent);
+      getAdapter().call<UrApiKind::urEnqueueEventsWaitWithBarrierExt>(
+          getHandleRef(), LowPower ? &Properties : nullptr, 0, nullptr,
+          (DiscardEvent && !EventForReuse) ? nullptr : &UREvent);
+    } catch (...) {
+      // A backend event created for the failed signal is not published.
+      if (CreatedHandle)
+        getAdapter().call_nocheck<UrApiKind::urEventRelease>(UREvent);
+      throw;
+    }
   } else {
     getAdapter().call<UrApiKind::urEnqueueEventsWaitWithBarrierExt>(
         getHandleRef(), nullptr, RawDepEvents.size(), RawDepEvents.data(),
@@ -592,7 +608,7 @@ EventImplPtr queue_impl::submit_barrier_scheduler_bypass(
   }
 
   if (EventForReuse) {
-    ResEvent->setHandleReusable(UREvent);
+    ResEvent->setHandleReusable(*this, UREvent, CreatedHandle);
   } else {
     if (!DiscardEvent) {
       ResEvent->setHandle(UREvent);

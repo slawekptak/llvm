@@ -121,17 +121,27 @@ public:
   /// exists.
   void materializeIPCEvent();
 
-  /// Returns an event UR handle and applies additional logic
-  /// related to reusable events.
+  /// Returns the UR handle that a signal of the event on \p Queue passes to
+  /// the backend. \p Created is set if the handle is a new backend event that
+  /// replaces the current one because the current one cannot record the
+  /// timestamps the signal needs; the replacement is published by
+  /// setHandleReusable once the backend has accepted the signal.
   ///
   /// \param Queue is a queue to be associated with the event
-  ur_event_handle_t getHandleReusable(queue_impl &Queue);
+  ur_event_handle_t getHandleReusable(queue_impl &Queue, bool &Created);
 
-  /// Sets the event UR handle and applies additional logic
-  /// related to reusable events.
+  /// Publishes the UR handle of a signal that the backend has accepted. The
+  /// backend event it replaces, if any, is released.
   ///
-  /// \param Handle is a UR handle to be set
-  void setHandleReusable(ur_event_handle_t Handle);
+  /// \param Handle is the UR handle of the signal
+  /// \param Created is the value getHandleReusable set
+  void setHandleReusable(queue_impl &Queue, ur_event_handle_t Handle,
+                         bool Created);
+
+  /// Whether a signal of this event on \p Queue records timestamps: the queue
+  /// has enable_profiling, or the event was created with
+  /// enable_profiling{true}.
+  bool signalNeedsTimestamps(const queue_impl &Queue) const;
 
   /// Waits for the event.
   ///
@@ -387,7 +397,14 @@ public:
 
   void setProfilingEnabled(bool Value) { MIsProfilingEnabled = Value; }
 
+  /// Records that the event was created with enable_profiling{true}, so every
+  /// signal of it records timestamps. Whether the current signal has them is
+  /// MIsProfilingEnabled.
+  void setProfilingRequested(bool Value) { MProfilingRequested = Value; }
+
   void setLowPower(bool Value) { MLowPower = Value; }
+
+  bool isLowPower() const noexcept { return MLowPower; }
 
   // Sets a command-buffer command when this event represents an enqueue to a
   // Command Buffer.
@@ -420,6 +437,14 @@ public:
   bool isHost() { return MIsHostEvent; }
 
   void markAsProfilingTagEvent() { MProfilingTagEvent = true; }
+
+  /// Marks the current command of the event as a signal of
+  /// enqueue_signal_event. A signal is an empty command and not a profiling
+  /// tag, whatever command the event had before.
+  void markAsReusableSignal() {
+    MIsReusableSignal = true;
+    MProfilingTagEvent = false;
+  }
 
   bool isProfilingTagEvent() const noexcept { return MProfilingTagEvent; }
 
@@ -459,6 +484,13 @@ protected:
   std::weak_ptr<queue_impl> MQueue;
   bool MIsProfilingEnabled = false;
   bool MLowPower = false;
+  // See setProfilingRequested.
+  bool MProfilingRequested = false;
+  // Whether the current UR handle is a backend event this event created with
+  // UR_EXP_EVENT_FLAG_ENABLE_PROFILING.
+  bool MHandleHasTimestamps = false;
+  // See markAsReusableSignal.
+  bool MIsReusableSignal = false;
 
   std::weak_ptr<queue_impl> MWorkerQueue;
   std::weak_ptr<queue_impl> MSubmittedQueue;
@@ -547,9 +579,11 @@ protected:
   // when needed.
   void initContextIfNeeded();
 
-  // Creates a backend UR event on \p Device with this event's profiling/IPC
-  // flags. The context must already be bound.
-  ur_event_handle_t createDeviceUrEvent(device_impl &Device);
+  // Creates a backend UR event on \p Device with this event's IPC flag and
+  // event mode, and with the profiling flag if \p WithTimestamps is set. The
+  // context must already be bound.
+  ur_event_handle_t createDeviceUrEvent(device_impl &Device,
+                                        bool WithTimestamps);
   // Event class represents 3 different kinds of operations:
   // | type  | has UR event | MContext | MIsHostTask | MIsDefaultConstructed |
   // | dev   | true         | !nullptr | false       | false                 |

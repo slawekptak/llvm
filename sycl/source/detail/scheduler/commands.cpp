@@ -1990,6 +1990,13 @@ EventImplPtr ExecCGCommand::makeEvent(const detail::CG &CG, queue_impl *Queue) {
       if (CG.getType() == CGType::ProfilingTag) {
         ResEvent->markAsProfilingTagEvent();
       }
+      // The event mode of submit_with_event is kept by the event: a backend
+      // event created for a later signal of it uses the mode.
+      if ((CG.getType() == CGType::Barrier ||
+           CG.getType() == CGType::BarrierWaitlist) &&
+          static_cast<const CGBarrier &>(CG).MEventMode ==
+              ext::oneapi::experimental::event_mode_enum::low_power)
+        ResEvent->setLowPower(true);
     }
   }
 

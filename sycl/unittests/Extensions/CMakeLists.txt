@@ -31,6 +31,7 @@ add_sycl_unittest(ExtensionsTests OBJECT
   USMPrefetch.cpp
   RegisterHostMemory.cpp
   ReusableEvents.cpp
+  ReusableEventsProfiling.cpp
   AsyncAlloc.cpp
   DeviceImageBackendContent.cpp
 )

@@ -206,3 +206,12 @@ int main() {
   std::cout << "Execution time: " << elapsed << " (nanoseconds)\n";
 }
 ```
+
+== Interaction with sycl_ext_oneapi_reusable_events
+
+The event returned by `submit_profiling_tag` can be passed to
+`enqueue_signal_event` of the
+link:sycl_ext_oneapi_reusable_events.asciidoc[sycl_ext_oneapi_reusable_events]
+extension. Once it is signaled again, the event no longer provides the tag's
+timestamps: the timestamps of the new signal follow the rules of that
+extension and do not depend on `aspect::ext_oneapi_queue_profiling_tag`.

@@ -164,3 +164,14 @@ int main() {
   E.wait();
 }
 ```
+
+== Interaction with sycl_ext_oneapi_reusable_events
+
+A backend that does not support the requested mode ignores the hint. The mode
+is attached to the event that `submit_with_event` returns; other events have
+the mode `event_mode_enum::none`. The `make_event` function of the
+link:sycl_ext_oneapi_reusable_events.asciidoc[sycl_ext_oneapi_reusable_events]
+extension accepts the same `event_mode` property. When such an event is
+enqueued for signaling again with `enqueue_signal_event`, it keeps its mode:
+every backend event created for it uses the mode. `enqueue_signal_event`
+itself does not accept the property.

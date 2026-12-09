@@ -138,7 +138,7 @@ _Returns:_ An event that is associated with context `ctxt`. The event has
 
 _Throws:_ An `exception` with the `errc::feature_not_supported` error code if
 `PropertyListT` contains an `enable_profiling` property that enables profiling
-timestamps and devices in `ctxt` do not have
+timestamps and not all devices in `ctxt` have
 `aspect::ext_oneapi_per_event_profiling`.
 
 '''
@@ -190,7 +190,11 @@ using enable_profiling_key = enable_profiling;
 } // namespace sycl::ext::oneapi::experimental
 ----
 
-This property controls whether the event captures profiling timestamps.
+This property controls whether the event captures profiling timestamps. It is
+attached to the event when the event is created, and it applies each time the
+event is enqueued for signaling, on any queue: every such signal captures
+timestamps. `enable_profiling{false}` is equivalent to not passing the
+property.
 
 _Effects_ (1): Creates a new `enable_profiling` property with a boolean value
 indicating whether the event captures profiling timestamp information.
@@ -218,6 +222,13 @@ completion latency. `event_mode_enum::none` requests no specific mode and is
 equivalent to not passing the property.
 
 Backends that do not support the requested mode will silently ignore this hint.
+
+This is the same property that the
+link:sycl_ext_intel_event_mode.asciidoc[sycl_ext_intel_event_mode] extension
+passes to `submit_with_event`. The mode is attached to the event when it is
+created, and it applies to every signal of the event: each backend event that
+the implementation creates for the event later uses it. An event that was not
+created with the property has the mode `event_mode_enum::none`.
 
 _Effects_ (1): Creates a new `event_mode` property with the given mode.
 
@@ -316,21 +327,17 @@ previously submitted commands have completed.
 After the barrier completes, a "tag" operation sets the status of `evt` to
 `info::event_command_status::complete`.
 
-The event's timestamp information is also set if the queue `q` was created with
-the `property::queue::enable_profiling` property or if the event `evt` was
-created with the `ext::oneapi::experimental::enable_profiling` property.
+Whether the signal has timestamps is decided for each call: it has them if
+the queue `q` was created with the `property::queue::enable_profiling` property
+or if the event `evt` was created with
+`ext::oneapi::experimental::enable_profiling{true}`. Nothing carries over from
+an earlier signal of the event, in either direction.
 Because the operation represented by the event is an empty command, the
 `info::event_profiling::command_start` timestamp is equivalent to the
 `info::event_profiling::command_end` timestamp, which reflects the time at which
 the event becomes signaled (enters the "complete" state).
-Applications are discouraged from using the
-`info::event_profiling::command_submit` timestamp, whose value is some time
-between the point when the host thread calls `enqueue_signal_event` and the
-`command_start` timestamp.
-
-[_Note:_ An implementation may simply set all three timestamps to the same
-value.
-_{endnote}_]
+The `info::event_profiling::command_submit` timestamp reflects the time at which
+the host thread calls `enqueue_signal_event`.
 
 It is unspecified whether the event ever has the
 `info::event_command_status::running` status.
@@ -367,6 +374,19 @@ case when _E1_ represents the completion of command _C_, and _C_ depends on
 some other event _E2_. If _E2_ is reassociated with a new command via
 `enqueue_signal_event`, a subsequent call to `E1.get_wait_list()` may still
 return _E2_ even though _E2_ is no longer a dependency.
+
+Profiling information queried with `event::get_profiling_info` refers to the
+command the event is associated with. The query throws an `exception` with the
+`errc::invalid` error code for an event that has not been enqueued for
+signaling yet, and for an event whose current signal has no timestamps.
+
+An event returned by `submit_profiling_tag` of the
+link:sycl_ext_oneapi_profiling_tag.asciidoc[sycl_ext_oneapi_profiling_tag]
+extension can be enqueued for signaling. The tag affects only the signal it
+produces: after the event is signaled again, it no longer provides the tag's
+timestamps, and the timestamps of the new signal follow the rules of
+`enqueue_signal_event`, independent of
+`aspect::ext_oneapi_queue_profiling_tag`.
 
 If another host thread is blocked waiting for event _E_ to complete via
 `event::wait` or `event::wait_and_throw` when event _E_ is reassociated with a
